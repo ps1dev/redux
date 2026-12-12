@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en-us">
+  <head>
+    <!-- MUST be first, and must run before anything else touches the page.
+         SharedArrayBuffer requires the document to be cross-origin isolated,
+         which requires Cross-Origin-Opener-Policy: same-origin plus
+         Cross-Origin-Embedder-Policy: require-corp on the wire. GitHub Pages
+         cannot send response headers at all - the Pages API takes exactly
+         cname, https_enforced, build_type and source - so this service worker
+         synthesises them client-side: it registers, reloads the page once, and
+         thereafter rewrites every response as it passes through.
+         Without it this build dies in preRun with
+         "DataCloneError: SharedArrayBuffer transfer requires
+         self.crossOriginIsolated", before main() exists.
+         Drop this line if you ever serve from a host that sends the real
+         headers - the two are alternatives, and running both charges every
+         cold visit a register-and-reload for nothing. -->
+    <script src="enable-threads.js"></script>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <!-- Relative, so it resolves next to the page: CI stages resources/pcsx-redux.ico there as favicon.ico. -->
+    <link rel="icon" href="favicon.ico">
+    <title>pcsx-redux - ps1dev tools</title>
+    <style>
+      :root { color-scheme: dark; }
+      body { background:#15171a; color:#d6d9dd; margin:0;
+             font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+      main { max-width:72rem; margin:0 auto; padding:2.5rem 1.5rem; }
+      h1 { font-size:1.6rem; margin:0 0 .25rem; color:#fff; letter-spacing:.02em; }
+      p.sub { margin:0 0 1.5rem; color:#8b9299; }
+      p.note { margin:0 0 1.5rem; padding:.7rem .9rem; border-left:3px solid #c9a227; background:#1b1e22;
+               color:#b9bfc6; font-size:.9rem; }
+      p.note.bad { border-left-color:#d0574b; }
+      a { color:#7fb2e5; text-decoration:none; }
+      a:hover { text-decoration:underline; }
+      #controls { display:flex; flex-wrap:wrap; gap:.6rem 1.4rem; align-items:center; margin:0 0 1rem; }
+      #controls label { color:#b9bfc6; }
+      button, input[type=number] { font:inherit; color:#d6d9dd; background:#23272c; border:1px solid #3a4047;
+                                   border-radius:3px; padding:.2rem .7rem; }
+      button:hover { border-color:#7fb2e5; cursor:pointer; }
+      input[type=number] { width:4.5rem; padding:.15rem .4rem; }
+      .hint { color:#6b7279; font-size:.85rem; }
+      #status { color:#8b9299; min-height:1.6em; }
+      progress { width:100%; height:.4rem; }
+      .frame { border:1px solid #2c3136; background:#000; }
+      canvas.emscripten { display:block; margin:0 auto; border:0; max-width:100%; }
+      details { margin-top:1rem; color:#8b9299; }
+      textarea { width:100%; box-sizing:border-box; background:#0f1113; color:#b9bfc6; border:1px solid #2c3136;
+                 font:12px/1.4 ui-monospace,monospace; }
+      footer { margin-top:2rem; color:#6b7279; font-size:.9rem; }
+      .spinner { display:none; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>pcsx-redux</h1>
+      <p class="sub">The PlayStation emulator and debugger, running in your browser. Discs and executables
+        you load are read locally and never uploaded. <a href="/">More ps1dev tools</a>.</p>
+      <p class="note" id="requirements">Needs a browser with WebGL 2 and SharedArrayBuffer: a current Chrome,
+        Edge or Firefox. The first visit reloads the page once to enable the latter.</p>
+
+      <div id="controls">
+        <span><button type="button" onclick="document.getElementById('loadFiles').click()">Load disc or exe...</button>
+          <input type="file" id="loadFiles" multiple hidden>
+          <span class="hint">or drop the files on the page (a .cue with its .bin files)</span></span>
+        <span><button type="button" onclick="Module.requestFullscreen(document.getElementById('pointerLock').checked,
+                                                                       document.getElementById('resize').checked)">Fullscreen</button>
+          <label><input type="checkbox" id="pointerLock" checked> lock mouse</label>
+          <label><input type="checkbox" id="resize"> resize canvas</label></span>
+        <label>Audio latency <input type="number" id="latency" min="0" max="100" step="5" disabled> ms</label>
+        <span class="hint">Then Emulation &rarr; Start. Esc shows or hides the menu while it runs.</span>
+      </div>
+
+      <div class="spinner" id='spinner'></div>
+      <div id="status">Downloading...</div>
+      <progress value="0" max="100" id="progress" hidden=1></progress>
+
+      <div class="frame">
+        <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" tabindex=-1></canvas>
+      </div>
+
+      <details><summary>Log</summary>
+        <textarea id="output" rows="10"></textarea>
+      </details>
+
+      <footer>
+        Source and issues: <a href="https://github.com/pcsx-redux/pcsx-redux">github.com/pcsx-redux/pcsx-redux</a>.
+        The desktop build adds the dynarec, the GDB server and the web server.
+      </footer>
+    </main>
+
+    <script type='text/javascript'>
+      (() => {
+        var missing = [];
+        try { if (!document.createElement('canvas').getContext('webgl2')) missing.push('WebGL 2'); }
+        catch (e) { missing.push('WebGL 2'); }
+        var report = () => {
+          if (!missing.length) return;
+          var r = document.getElementById('requirements');
+          r.className = 'note bad';
+          r.textContent = 'This browser is missing ' + missing.join(' and ') + ', which pcsx-redux needs to run.';
+        };
+        if (typeof SharedArrayBuffer === 'undefined') {
+          if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+            missing.push('SharedArrayBuffer');
+          } else {
+            // A first visit reloads itself once the isolation service worker is active. If it is
+            // still not isolated after that window, the worker failed to register.
+            setTimeout(() => {
+              if (typeof SharedArrayBuffer !== 'undefined' || missing.includes('SharedArrayBuffer')) return;
+              missing.push('SharedArrayBuffer');
+              report();
+            }, 10000);
+          }
+        }
+        report();
+      })();
+    </script>
+    <script type='text/javascript'>
+      var statusElement = document.getElementById('status');
+      var progressElement = document.getElementById('progress');
+      var spinnerElement = document.getElementById('spinner');
+      var canvasElement = document.getElementById('canvas');
+      var outputElement = document.getElementById('output');
+      if (outputElement) outputElement.value = ''; // clear browser cache
+
+      // As a default initial behavior, pop up an alert when webgl context is lost. To make your
+      // application robust, you may want to override this behavior before shipping!
+      // See http://www.khronos.org/registry/webgl/specs/latest/1.0/#5.15.2
+      canvasElement.addEventListener('webglcontextlost', (e) => {
+        alert('WebGL context lost. You will need to reload the page.');
+        e.preventDefault();
+      }, false);
+
+      var setStatus = (text) => {
+        if (!setStatus.last) setStatus.last = { time: Date.now(), text: '' };
+        if (text === setStatus.last.text) return;
+        var m = text.match(/([^(]+)\((\d+(\.\d+)?)\/(\d+)\)/);
+        var now = Date.now();
+        // if this is a progress update, skip it if too soon
+        if (m && now - setStatus.last.time < 30) return;
+        setStatus.last.time = now;
+        setStatus.last.text = text;
+        if (m) {
+          text = m[1];
+          progressElement.value = parseInt(m[2])*100;
+          progressElement.max = parseInt(m[4])*100;
+          progressElement.hidden = false;
+          spinnerElement.hidden = false;
+        } else {
+          progressElement.value = null;
+          progressElement.max = null;
+          progressElement.hidden = true;
+          if (!text) spinnerElement.style.display = 'none';
+        }
+        statusElement.innerHTML = text;
+      };
+
+      var Module = {
+        print(...args) {
+          console.log(...args);
+          // These replacements are necessary if you render to raw HTML
+          //text = text.replace(/&/g, "&amp;");
+          //text = text.replace(/</g, "&lt;");
+          //text = text.replace(/>/g, "&gt;");
+          //text = text.replace('\n', '<br>', 'g');
+          if (outputElement) {
+            var text = args.join(' ');
+            outputElement.value += text + "\n";
+            outputElement.scrollTop = outputElement.scrollHeight; // focus on bottom
+          }
+        },
+        canvas: canvasElement,
+        setStatus: setStatus,
+        postRun: [() => {
+          // main() has returned with the main loop registered, so the emulator exists.
+          var latency = document.getElementById('latency');
+          latency.value = Module.ccall('pcsxGetLatencyMargin', 'number', [], []);
+          latency.disabled = false;
+          // The SPU configuration window has the same setting, so re-read it whenever the
+          // control is about to be used.
+          latency.addEventListener('focus', () => {
+            latency.value = Module.ccall('pcsxGetLatencyMargin', 'number', [], []);
+          });
+          latency.addEventListener('change', () => {
+            var ms = Math.max(0, Math.min(100, Math.round(Number(latency.value)) || 0));
+            latency.value = ms;
+            Module.ccall('pcsxSetLatencyMargin', null, ['number'], [ms]);
+          });
+          // Files picked or dropped while the runtime was still loading are opened now.
+          window.pcsxReady = true;
+          (window.pcsxPending || []).splice(0).forEach((list) => loadFiles(list));
+        }],
+        totalDependencies: 0,
+        monitorRunDependencies(left) {
+          this.totalDependencies = Math.max(this.totalDependencies, left);
+          setStatus(left ? 'Preparing... (' + (this.totalDependencies-left) + '/' + this.totalDependencies + ')' : 'All downloads complete.');
+        }
+      };
+      setStatus('Downloading...');
+      window.onerror = window.onunhandledrejection = () => {
+        // TODO: do not warn on ok events like simulating an infinite loop or exitStatus
+        setStatus('Exception thrown, see JavaScript console');
+        spinnerElement.style.display = 'none';
+        setStatus = (text) => {
+          if (text) console.error('[post-exception status] ' + text);
+        };
+      };
+
+      // Booting from the address: ?exe=, ?iso= or ?cue= name what to boot, ?pcdrv= a zip unpacked as
+      // the PCdrv directory, and ?bundle= a single zip holding both, booting ?boot= inside it, or
+      // else the one .ps-exe, .exe or .cue at its root. URLs are relative to this page, and another
+      // origin has to send Access-Control-Allow-Origin. Everything is fetched into /web before main()
+      // runs, since main() refuses command line paths that do not exist yet.
+      (() => {
+        var params = new URLSearchParams(location.search);
+        if (!['exe', 'iso', 'cue', 'pcdrv', 'bundle'].some((k) => params.get(k))) return;
+        // emscripten takes this array as argv when the runtime script loads, well before preRun,
+        // and with ASSERTIONS it then guards Module.arguments against being replaced or written.
+        // main() is handed this same array, so the arguments are pushed into it once fetched.
+        var argv = Module.arguments = [];
+
+        var fetchBytes = (url) => {
+          var where = new URL(url, location.href).href;
+          var fail = (why) => { throw new Error('Could not load ' + where + ': ' + why); };
+          return fetch(where).then(
+            (r) => r.ok ? r.arrayBuffer().then((b) => new Uint8Array(b)) : fail('HTTP ' + r.status + ' ' + r.statusText),
+            () => fail('network error, or the server does not allow cross-origin requests'));
+        };
+        var write = (path, data) => {
+          FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
+          FS.writeFile(path, data);
+        };
+
+        // Reads a zip's central directory and inflates its entries: stored and deflate only,
+        // no zip64, which covers anything a ps1dev project ships.
+        var unzip = (zip) => {
+          var view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+          var end = zip.length - 22;
+          while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end--;
+          if (end < 0) return Promise.reject(new Error('not a zip file'));
+          var count = view.getUint16(end + 10, true), at = view.getUint32(end + 16, true);
+          var entries = [];
+          for (var i = 0; i < count; i++) {
+            if (view.getUint32(at, true) !== 0x02014b50) return Promise.reject(new Error('damaged zip directory'));
+            var method = view.getUint16(at + 10, true), size = view.getUint32(at + 20, true);
+            var nameLength = view.getUint16(at + 28, true), local = view.getUint32(at + 42, true);
+            var name = new TextDecoder().decode(zip.subarray(at + 46, at + 46 + nameLength)).replace(/\\/g, '/');
+            at += 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
+            if (name.endsWith('/')) continue;
+            if (name.split('/').some((part) => part === '..' || part === '') || method & ~8)
+              return Promise.reject(new Error('unsupported zip entry ' + name));
+            var start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+            var data = zip.subarray(start, start + size);
+            entries.push(Promise.resolve(method ? new Response(new Blob([data]).stream()
+              .pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer().then((b) => new Uint8Array(b)) : data)
+              .then(((name) => (data) => ({ name, data }))(name)));
+          }
+          return Promise.all(entries);
+        };
+        var unpack = (url, dir) => fetchBytes(url).then(unzip).then((files) => {
+          files.forEach((f) => write(dir + '/' + f.name, f.data));
+          return files.map((f) => f.name);
+        });
+        // A .cue brings the track files it names, fetched from next to it.
+        var fetchDisc = (url) => fetchBytes(url).then((data) => {
+          var base = new URL(url, location.href);
+          var name = base.pathname.split('/').pop() || 'disc.iso';
+          write('/web/disc/' + name, data);
+          if (!/\.cue$/i.test(name)) return '/web/disc/' + name;
+          var tracks = Array.from(new TextDecoder().decode(data).matchAll(/^\s*FILE\s+"?([^"\r\n]+?)"?\s+\S+\s*$/gim),
+                                  (m) => m[1]);
+          return Promise.all(tracks.map((t) => fetchBytes(new URL(t, base).href).then((b) => write('/web/disc/' + t, b))))
+            .then(() => '/web/disc/' + name);
+        });
+        var isExe = (path) => /\.(ps-?exe|exe|elf|psx|cpe)$/i.test(path);
+
+        var boot = () => {
+          // An exe can boot with a disc in the drive, but a bundle brings its own boot file and
+          // PCdrv directory, and there is one drive.
+          var given = ['exe', 'iso', 'cue', 'pcdrv', 'bundle'].filter((k) => params.get(k));
+          if ((params.get('bundle') && given.length > 1) || (params.get('iso') && params.get('cue')))
+            return Promise.reject(new Error('These cannot be combined: ' + given.join(', ') +
+                                            '. A bundle= goes alone, and a page takes one iso= or cue=.'));
+          var pcdrvBase = null, tasks = [];
+          if (params.get('bundle')) {
+            tasks.push(unpack(params.get('bundle'), '/web/bundle').then((names) => {
+              var pick = params.get('boot');
+              if (!pick) {
+                var roots = names.filter((n) => !n.includes('/') && /\.(ps-?exe|exe|cue)$/i.test(n));
+                if (roots.length !== 1)
+                  throw new Error('The bundle ' + params.get('bundle') + ' needs a boot= parameter: it has ' +
+                                  (roots.length ? roots.join(', ') : 'no .ps-exe, .exe or .cue') + ' at its root.');
+                pick = roots[0];
+              } else if (!names.includes(pick)) {
+                throw new Error('The bundle ' + params.get('bundle') + ' has no ' + pick + '.');
+              }
+              pcdrvBase = '/web/bundle';
+              return [isExe(pick) ? '-loadexe' : '-iso', '/web/bundle/' + pick];
+            }));
+          }
+          if (params.get('exe')) {
+            tasks.push(fetchBytes(params.get('exe')).then((data) => {
+              write('/web/boot.ps-exe', data);
+              return ['-loadexe', '/web/boot.ps-exe'];
+            }));
+          }
+          if (params.get('iso') || params.get('cue')) {
+            tasks.push(fetchDisc(params.get('cue') || params.get('iso')).then((path) => ['-iso', path]));
+          }
+          if (params.get('pcdrv')) {
+            tasks.push(unpack(params.get('pcdrv'), '/web/pcdrv').then(() => { pcdrvBase = '/web/pcdrv'; return []; }));
+          }
+          return Promise.all(tasks).then((lists) => {
+            var args = ['-run'].concat(...lists);
+            if (pcdrvBase) args.push('-pcdrv', '-pcdrvbase', pcdrvBase);
+            return args;
+          });
+        };
+
+        Module.preRun = [() => {
+          addRunDependency('web-boot');
+          boot().then((args) => {
+            argv.push(...args);
+            console.log('Booting with ' + args.join(' '));
+          }).catch((e) => {
+            // The emulator still starts, with nothing loaded, so the file picker keeps working.
+            console.error(e);
+            var note = document.createElement('p');
+            note.className = 'note bad';
+            note.id = 'bootError';
+            note.textContent = e.message;
+            document.getElementById('controls').before(note);
+          }).finally(() => removeRunDependency('web-boot'));
+        }];
+      })();
+    </script>
+    <script async type="text/javascript" src="pcsx-redux.js"></script>
+    <script type='text/javascript'>
+      // Picked or dropped files go into one directory of the virtual filesystem together, so a
+      // .cue finds the .bin files it names, then the cue (or the only file) is opened the way a
+      // desktop drop is. This replaces SDL's own drop handling, which puts every dropped file in
+      // a directory of its own.
+      var loadCount = 0;
+      function loadFiles(files) {
+        var list = Array.from(files || []);
+        if (!list.length) return;
+        if (!window.pcsxReady) {
+          (window.pcsxPending = window.pcsxPending || []).push(list);
+          return;
+        }
+        var dir = '/tmp/load/' + (loadCount++);
+        try { FS.mkdir('/tmp/load'); } catch (e) {}
+        FS.mkdir(dir);
+        Promise.all(list.map((f) => f.arrayBuffer().then((b) => FS.writeFile(dir + '/' + f.name, new Uint8Array(b)))))
+          .then(() => {
+            var pick = list.find((f) => f.name.toLowerCase().endsWith('.cue')) || list[0];
+            Module.ccall('pcsxOpenFile', null, ['string'], [dir + '/' + pick.name]);
+          })
+          .catch((e) => console.error('Loading ' + list.map((f) => f.name).join(', ') + ' failed:', e));
+      }
+      document.getElementById('loadFiles').addEventListener('change', (e) => {
+        loadFiles(e.target.files);
+        e.target.value = '';
+      });
+      var hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
+      window.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); }, true);
+      window.addEventListener('drop', (e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        loadFiles(e.dataTransfer.files);
+      }, true);
+    </script>
+  </body>
+</html>
